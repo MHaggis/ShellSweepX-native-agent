@@ -1,0 +1,53 @@
+name: Clean Windows web-file inventory
+on:
+  push:
+    branches: [benign-windows-inventory]
+    paths: ['.github/workflows/benign-windows-inventory.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Count unique eligible files in explicit clean web/template roots
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $roots = @(
+            'C:\inetpub\wwwroot',
+            'C:\Program Files\IIS Express\WebMatrix',
+            'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\ASP.NETWebAdminFiles',
+            'C:\Windows\Microsoft.NET\Framework\v4.0.30319\ASP.NETWebAdminFiles'
+          )
+          $extensions = @('.html','.htm','.asp','.aspx','.ashx','.asmx','.asax','.master','.ascx','.php','.jsp','.jspx')
+          $globalSet = [System.Collections.Generic.HashSet[string]]::new()
+          foreach ($root in $roots) {
+            if (-not (Test-Path -LiteralPath $root -PathType Container)) {
+              Write-Output ([pscustomobject]@{root=$root; present=$false; eligible=0; unique_global=0; by_extension=@{}} | ConvertTo-Json -Compress)
+              continue
+            }
+            if ((Get-Item -LiteralPath $root).Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $pending = [System.Collections.Generic.Stack[string]]::new()
+            $pending.Push($root)
+            $eligible = 0; $unique = 0; $entries = 0; $counts = @{}
+            while ($pending.Count -gt 0 -and $entries -lt 10000) {
+              $dir = $pending.Pop()
+              foreach ($entry in (Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue)) {
+                if (++$entries -gt 10000) { break }
+                if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                if ($entry.PSIsContainer) { $pending.Push($entry.FullName); continue }
+                $ext = $entry.Extension.ToLowerInvariant()
+                if ($ext -notin $extensions -or $entry.Length -gt 1048576) { continue }
+                $eligible++
+                try {
+                  $hash = (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash
+                  if ($globalSet.Add($hash)) { $unique++; $counts[$ext] = 1 + [int]$counts[$ext] }
+                } catch { continue }
+              }
+            }
+            Write-Output ([pscustomobject]@{root=$root; present=$true; eligible=$eligible; unique_global=$unique; by_extension=$counts; partial=($pending.Count -gt 0)} | ConvertTo-Json -Compress)
+          }
+          Write-Output "Total distinct eligible web/template files: $($globalSet.Count)"
+          Write-Output "Inventory only; no raw file contents, file-level hashes, or user data copied or uploaded."
