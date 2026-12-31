@@ -15,6 +15,10 @@ allowed=set(TfidfVectorizer().get_params(deep=False))
 assert set(p) <= allowed and p["preprocessor"] is None and p["tokenizer"] is None and p["analyzer"]=="word"
 assert p["dtype"] in ("float32","float64")
 p["dtype"]=np.dtype(p["dtype"]).type
+# JSON preserves the two integers but converts the original tuple into a list.
+ngram=p["ngram_range"]
+assert isinstance(ngram,list) and len(ngram)==2 and all(type(i) is int for i in ngram) and 1<=ngram[0]<=ngram[1]<=5
+p["ngram_range"]=tuple(ngram)
 vocab=d["vocabulary"]; n=len(vocab)
 assert 0<n<=5000 and all(type(i) is int for i in vocab.values()) and set(vocab.values())==set(range(n))
 assert d["classes"]==[0,1]
