@@ -1,0 +1,44 @@
+name: Legacy model compatibility proof
+on:
+  push:
+    branches: [legacy-model-migration]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline-parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build legacy dependency image and current runtime
+        run: |
+          set -euo pipefail
+          docker build -t shellsweep-legacy-export - <<'DOCKER'
+          FROM python:3.11-slim
+          RUN pip install --no-cache-dir --only-binary=:all: scikit-learn==1.3.0 numpy==1.26.4 scipy==1.11.4 joblib==1.3.2 threadpoolctl==3.2.0
+          DOCKER
+          docker build -t shellsweep-modern-review ShellSweepX
+      - name: Offline legacy export and modern prediction parity
+        run: |
+          set -euo pipefail
+          exchange="$(mktemp -d)"
+          candidate="$(mktemp -d)"
+          trap 'rm -rf "$exchange" "$candidate"' EXIT
+          chmod 755 "$exchange"
+          chmod 777 "$candidate"
+          # Only these verified public artifacts and the fixed exporter enter this disposable container.
+          sha256sum ShellSweepX/models/model.pkl ShellSweepX/models/vectorizer.pkl
+          flags=(--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 --tmpfs /tmp:rw,noexec,nosuid,nodev --memory 2g --pids-limit 128 --env OPENBLAS_NUM_THREADS=1 --env OMP_NUM_THREADS=1 --env PYTHONDONTWRITEBYTECODE=1)
+          docker run "${flags[@]}" -v "$PWD/ShellSweepX/models/model.pkl:/legacy/model.pkl:ro" -v "$PWD/ShellSweepX/models/vectorizer.pkl:/legacy/vectorizer.pkl:ro" -v "$PWD/ShellSweepX/migration/export_legacy.py:/export.py:ro" shellsweep-legacy-export python /export.py > "$exchange/legacy.json"
+          chmod 644 "$exchange/legacy.json"
+          docker run "${flags[@]}" --env PYTHONPATH=/app -v "$exchange:/exchange:ro" -v "$candidate:/candidate:rw" shellsweep-modern-review python /app/migration/reconstruct.py
+          # Publish metrics only; new candidate artifacts remain ephemeral pending review.
+          cp "$candidate/model_manifest.json" "$RUNNER_TEMP/migration-manifest.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: migration-parity-manifest
+          path: ${{ runner.temp }}/migration-manifest.json
+          retention-days: 7
