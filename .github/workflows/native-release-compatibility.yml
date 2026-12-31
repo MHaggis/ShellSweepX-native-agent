@@ -1,0 +1,33 @@
+name: Direct original model compatibility
+on:
+  push:
+    branches: [native-release-compatibility]
+permissions:
+  contents: read
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build locked current and exact legacy runtime
+        run: |
+          set -euo pipefail
+          docker build -t shellsweep-legacy-export - <<'DOCKER'
+          FROM python:3.11-slim
+          RUN pip install --no-cache-dir --only-binary=:all: scikit-learn==1.3.0 numpy==1.26.4 scipy==1.11.4 joblib==1.3.2 threadpoolctl==3.2.0
+          DOCKER
+          docker build -t shellsweep-modern-review ShellSweepX
+      - name: Compare direct legacy load in isolated runtimes
+        run: |
+          set -euo pipefail
+          exchange="$(mktemp -d)"
+          trap 'rm -rf "$exchange"' EXIT
+          chmod 755 "$exchange"
+          flags=(--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 --tmpfs /tmp:rw,noexec,nosuid,nodev --memory 2g --pids-limit 128 --env OPENBLAS_NUM_THREADS=1 --env OMP_NUM_THREADS=1 --env PYTHONDONTWRITEBYTECODE=1)
+          original=(-v "$PWD/ShellSweepX/models/model.pkl:/legacy/model.pkl:ro" -v "$PWD/ShellSweepX/models/vectorizer.pkl:/legacy/vectorizer.pkl:ro")
+          docker run "${flags[@]}" "${original[@]}" -v "$PWD/ShellSweepX/migration/export_legacy.py:/export.py:ro" shellsweep-legacy-export python /export.py > "$exchange/legacy.json"
+          chmod 644 "$exchange/legacy.json"
+          docker run "${flags[@]}" "${original[@]}" -v "$exchange:/exchange:ro" shellsweep-modern-review python /app/migration/direct_legacy_compatibility.py
