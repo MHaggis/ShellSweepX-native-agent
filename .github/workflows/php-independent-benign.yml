@@ -1,0 +1,50 @@
+name: Independent clean PHP project validation
+on:
+  push:
+    branches: [php-independent-benign]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build model runtimes before loading benchmark
+        run: |
+          set -euo pipefail
+          docker build -t shellsweep-legacy-export - <<'DOCKER'
+          FROM python:3.11-slim
+          RUN pip install --no-cache-dir --only-binary=:all: scikit-learn==1.3.0 numpy==1.26.4 scipy==1.11.4 joblib==1.3.2 threadpoolctl==3.2.0
+          DOCKER
+          docker build -t shellsweep-modern-review ShellSweepX
+      - name: Compare baseline and PHP-only challenger in isolated sandbox
+        run: |
+          set -euo pipefail
+          exchange="$(mktemp -d)"
+          candidate="$(mktemp -d)"
+          benchmark="$(mktemp -d)"
+          clean="$(mktemp -d)"
+          trap 'rm -rf "$exchange" "$candidate" "$benchmark" "$clean"' EXIT
+          chmod 755 "$exchange" "$benchmark" "$clean"
+          chmod 777 "$candidate"
+          # Author's published academic benchmark. Keep ZIP intact, never extract or execute its members.
+          curl --fail --silent --show-error --location --proto '=https' --max-time 120 --max-filesize 17530398 --output "$benchmark/benchmark.zip" 'https://github.com/hannousse/Cleaned-PHP-Webshell-dataset/files/6792868/cleaned_dataset.zip'
+          test "$(stat -c %s "$benchmark/benchmark.zip")" = 17530398
+          chmod 644 "$benchmark/benchmark.zip"
+          python3 ShellSweepX/migration/fetch_benign_php.py ShellSweepX/migration/php_benign_manifest.json "$clean"
+          chmod 644 "$clean"/*.txt
+          flags=(--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 --tmpfs /tmp:rw,noexec,nosuid,nodev --memory 2g --pids-limit 128 --env OPENBLAS_NUM_THREADS=1 --env OMP_NUM_THREADS=1 --env PYTHONDONTWRITEBYTECODE=1)
+          original=(-v "$PWD/ShellSweepX/models/model.pkl:/legacy/model.pkl:ro" -v "$PWD/ShellSweepX/models/vectorizer.pkl:/legacy/vectorizer.pkl:ro")
+          docker run "${flags[@]}" "${original[@]}" -v "$PWD/ShellSweepX/migration/export_legacy.py:/export.py:ro" shellsweep-legacy-export python /export.py > "$exchange/legacy.json"
+          chmod 644 "$exchange/legacy.json"
+          docker run "${flags[@]}" --env PYTHONPATH=/app -v "$exchange:/exchange:ro" -v "$candidate:/candidate:rw" shellsweep-modern-review python /app/migration/reconstruct.py
+          docker run "${flags[@]}" --env PYTHONPATH=/app -v "$benchmark:/benchmark:ro" -v "$candidate:/candidate:ro" -v "$clean:/clean:ro" shellsweep-modern-review python /app/migration/evaluate_independent_benign.py | tee "$RUNNER_TEMP/independent-benign-metrics.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: independent-benign-aggregate-metrics
+          path: ${{ runner.temp }}/independent-benign-metrics.json
+          retention-days: 7
